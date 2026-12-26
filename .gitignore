@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+build/
+.venv/
+.ruff_cache/
+.pytest_cache/
+outputs/
+dist/
+
+# Controlled Zenodo bundles (unpacked locally; never committed to Git)
+data/
+models/
+paper/inputs/
+encoders/
+pcaps/
+
+# Optional local third-party assets and legacy scratch folders
+external/
+local-only/

@@ -1,0 +1,34 @@
+cff-version: 1.2.0
+message: >-
+  If you use DoScope-Bench code, pretrained weights, or controlled dataset
+  bundles, please cite this repository and the associated Zenodo dataset record.
+  Full author list, venue, and final bibliographic metadata will be updated upon
+  manuscript acceptance.
+title: "DoScope-Bench: Unified Request-Level Detection of Dual-Vector DoS in LLM Services"
+type: software
+version: "1.0.0"
+date-released: "2026-12-26"
+license: MIT
+repository-code: "https://github.com/qy201706/DoScope-Bench"
+url: "https://github.com/qy201706/DoScope-Bench"
+doi: "10.5281/zenodo.25655955"
+authors:
+  - given-names: Yi
+    family-names: Qing
+keywords:
+  - LLM security
+  - Denial-of-Service
+  - resource exhaustion
+  - request-level detection
+  - benchmark
+  - dual-vector DoS
+preferred-citation:
+  type: unpublished
+  title: "Unified Request-Level Detection of Dual-Vector DoS in LLM Services"
+  authors:
+    - given-names: Yi
+      family-names: Qing
+  year: 2026
+  notes: "Preprint / under review. Full author list and publication venue will be updated upon acceptance."
+  url: "https://github.com/qy201706/DoScope-Bench"
+  doi: "10.5281/zenodo.25655955"

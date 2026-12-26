@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doscope-bench"
+version = "1.0.0"
+description = "DoScope-Bench: Offline and gateway request-level detection benchmark for dual-vector DoS in LLM services"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Yi Qing" }]
+keywords = ["llm-security", "dos-detection", "benchmark", "network-security"]
+dependencies = [
+    "numpy>=2.0,<3.0",
+    "scipy>=1.13,<2.0",
+    "scikit-learn>=1.5,<2.0",
+    "pyarrow>=17.0",
+    "matplotlib>=3.9",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+model = [
+    "torch>=2.5,<3.0",
+]
+baselines = [
+    "torch>=2.5,<3.0",
+    "transformers>=4.48",
+    "tokenizers>=0.20",
+]
+gateway = [
+    "torch>=2.5,<3.0",
+    "aiohttp>=3.10",
+]
+wire = [
+    "dpkt>=1.9.8",
+    "zstandard>=0.22",
+]
+wire-nfstream = [
+    "dpkt>=1.9.8",
+    "zstandard>=0.22",
+    "nfstream>=6.5",
+]
+all = [
+    "torch>=2.5,<3.0",
+    "transformers>=4.48",
+    "tokenizers>=0.20",
+    "aiohttp>=3.10",
+    "dpkt>=1.9.8",
+    "zstandard>=0.22",
+]
+
+[project.urls]
+Homepage = "https://github.com/qy201706/DoScope-Bench"
+Repository = "https://github.com/qy201706/DoScope-Bench"
+Dataset = "https://doi.org/10.5281/zenodo.25655955"
+
+[project.scripts]
+doscope = "doscope.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["doscope*", "experiments*", "plots*"]
+
+[tool.setuptools.package-data]
+doscope = ["projection.cpp"]
