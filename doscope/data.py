@@ -13,7 +13,7 @@ def _find_root() -> Path:
     if env:
         return Path(env).expanduser().resolve()
     pkg_parent = Path(__file__).resolve().parents[1]
-    if (pkg_parent / "paper").is_dir() or (pkg_parent / "SHA256SUMS").is_file():
+    if (pkg_parent / "SHA256SUMS").is_file() or (pkg_parent / "pyproject.toml").is_file():
         return pkg_parent
     return Path.cwd().resolve()
 
@@ -32,7 +32,7 @@ def require_data_bundle() -> None:
             "DoScope-Bench core data bundle is not unpacked at "
             f"{ROOT} (missing: {', '.join(missing)}). "
             f"Download DoScope-Bench-core-v1.0.0.tar.gz from {ZENODO_DOI} "
-            "and follow DATA_ACCESS.md to extract it into the repository root."
+            "and follow DATA.md to extract it into the repository root."
         )
 
 

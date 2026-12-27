@@ -1,2 +1,0 @@
--r requirements-model.txt
-aiohttp>=3.10

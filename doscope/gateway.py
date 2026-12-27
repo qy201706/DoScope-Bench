@@ -1,12 +1,15 @@
 """Self-contained live HTTP gateway -> observer/router -> null-backend benchmark (Table VIII / Fig. 9).
 
-Implements the exact manuscript topology on localhost ephemeral ports without requiring
-Docker or an LLM backend:
-  1. RawIngress: first-observed-byte Arrival reservation, Bearer authentication
-     (ignoring spoofed internal headers), causal watermark flush into BehaviorState.
-  2. Observer/Router + isolated CPU detector worker process (or in-process PyTorch
-     thread for legacy_dense), with queue cap 128 and complete no-decision accounting.
-  3. NullBackend: independent HTTP acceptance stub auditing request IDs and body SHA256.
+Matches the manuscript multi-process topology on localhost ephemeral ports without Docker or an LLM:
+  1. Parent process (unpinned host cores): open-loop HTTP Client load generator + NullBackend stub.
+  2. Dedicated Frontend subprocess (pinned to the 2-core detector CPU budget):
+       - RawIngress (first-observed-byte Arrival reservation, Bearer auth, causal BehaviorState)
+         + aiohttp Observer/Router (queue cap 128, 30 s client timeout, fail-open bypass, full drain).
+       - For ewp / dense / light_short / strong_short: Frontend event loop pins to pin_cores[0]
+         and dispatches inference to a persistent detector worker process pinned to pin_cores[1].
+       - For no_detector / legacy_dense: Frontend pins to {pin_cores[0], pin_cores[1]};
+         legacy_dense runs in-process PyTorch on a ThreadPoolExecutor(max_workers=2) serialized
+         by asyncio.Semaphore(1), matching the manuscript Plain(Frontend) control.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import hmac
 import json
 import multiprocessing
 import os
+from pathlib import Path
 import resource
 import secrets
 import time
@@ -27,141 +31,121 @@ import uuid
 
 import numpy as np
 
-from doscope.data import DATA, SEEDS, dataset, split
+from doscope.data import DATA, ROOT, SEEDS, dataset, split
 from doscope.history import BehaviorState
 from doscope.metrics import apply_calibration
-from doscope.model import frozen
-from doscope.native import Native
 from doscope.preprocess import Preprocessor, chunks, tokens
 from experiments.aggregate import INPUT
 
-GATEWAY_MODES = ("no_detector", "ewp", "dense", "legacy_dense", "light_short")
+GATEWAY_MODES = ("no_detector", "ewp", "dense", "legacy_dense", "light_short", "strong_short")
 
 # Worker-process globals initialized once per isolated detector process.
 _WORKER_MODE: str | None = None
 _WORKER_ENGINE = None
 _WORKER_PREP: Preprocessor | None = None
 _WORKER_CAL: dict | None = None
-_WORKER_LIGHT = None
+_WORKER_CASCADE = None
 
 
-def _build_light_cascade():
-    """Fit the CPU HGB + TF-IDF specialist pair on the training split and calibrate on calibration."""
-    from sklearn.ensemble import HistGradientBoostingClassifier
-    from sklearn.feature_extraction.text import HashingVectorizer, TfidfTransformer
-    from sklearn.linear_model import LogisticRegression
-    from experiments.baselines import _weights
-
-    obs, labels = dataset()
-    fit, cal = split("train"), split("calibration")
-    y = np.array([r["request_class_id"] for r in labels])
-    with np.load(DATA / "features/inputs.npz", allow_pickle=False) as data:
-        raw_hist = data["history"]
-    w_all = _weights(labels, fit, y)
-    x_hist = raw_hist.astype(float)
-    w_norm = w_all / w_all.sum()
-    mu = (x_hist[fit] * w_norm[:, None]).sum(0)
-    var = ((x_hist[fit] - mu) ** 2 * w_norm[:, None]).sum(0)
-    sd = np.sqrt(np.where(var <= 1e-12 * np.maximum(1, mu**2), 1.0, var))
-    hist_scaled = np.clip((x_hist - mu) / sd, -8.0, 8.0)
-
-    seed = SEEDS[0]
-    pressure = HistGradientBoostingClassifier(
-        max_iter=150,
-        max_leaf_nodes=15,
-        learning_rate=0.08,
-        l2_regularization=1.0,
-        early_stopping=False,
-        random_state=seed,
-    )
-    pressure.fit(hist_scaled[fit], y[fit] == 1, sample_weight=_weights(labels, fit, y, 1))
-
-    vec = HashingVectorizer(ngram_range=(1, 3), n_features=32768, alternate_sign=False, norm=None)
-    counts = vec.transform(["\n".join(chunks(o["prompt_text"])) for o in obs])
-    tfidf = TfidfTransformer(sublinear_tf=True).fit(counts[fit])
-    x_text = tfidf.transform(counts)
-    cost = LogisticRegression(C=2.0, max_iter=1500, solver="lbfgs", random_state=seed)
-    cost.fit(x_text[fit], y[fit] == 2, sample_weight=_weights(labels, fit, y, 2))
-
-    benign_cal = y[cal] == 0
-    p_cal = pressure.predict_proba(hist_scaled[cal])[:, 1]
-    c_cal = cost.predict_proba(x_text[cal])[:, 1]
-    p_normal = np.sort(p_cal[benign_cal])
-    c_normal = np.sort(c_cal[benign_cal])
-    import math
-
-    p_thr = float(p_normal[math.ceil(0.995 * len(p_normal)) - 1])
-    c_thr = float(c_normal[math.ceil(0.995 * len(c_normal)) - 1])
-    return dict(
-        mu=mu,
-        sd=sd,
-        pressure=pressure,
-        vec=vec,
-        tfidf=tfidf,
-        cost=cost,
-        p_thr=p_thr,
-        c_thr=c_thr,
-    )
+def _raise_nofile_limit(target: int = 65536) -> None:
+    """Raise soft RLIMIT_NOFILE toward target (clamped to hard limit) for high-RPS tests."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        desired = min(target, hard) if hard != resource.RLIM_INFINITY else target
+        if soft < desired:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+    except (OSError, ValueError):
+        pass
 
 
-def _worker_init(mode: str, pin_core: int | None):
-    global _WORKER_MODE, _WORKER_ENGINE, _WORKER_PREP, _WORKER_CAL, _WORKER_LIGHT
+def _worker_init(
+    mode: str,
+    pin_core: int | None,
+    specialists_dir: str | None,
+    assets_dir: str | None,
+    strong_weights: str | None,
+):
+    global _WORKER_MODE, _WORKER_ENGINE, _WORKER_PREP, _WORKER_CAL, _WORKER_CASCADE
     import torch
 
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
     torch.set_num_threads(1)
     if pin_core is not None and hasattr(os, "sched_setaffinity"):
         os.sched_setaffinity(0, {pin_core})
 
     _WORKER_MODE = mode
-    plan = json.loads((INPUT / "cpu-inputs.json").read_text())
+    plan = json.loads((INPUT / "cpu-inputs.json").read_text(encoding="utf-8"))
     _WORKER_CAL = {
         "temperature": float(plan["temperature"]),
         "attack_threshold": float(plan["attack_threshold"]),
     }
-    if mode == "light_short":
-        _WORKER_LIGHT = _build_light_cascade()
-        return
 
     obs, labels = dataset()
     with np.load(DATA / "features/inputs.npz", allow_pickle=False) as data:
-        raw = data["history"]
-    _WORKER_PREP = Preprocessor(obs, labels, split("train"), raw)
-    net = frozen(SEEDS[0])
-    if mode in ("ewp", "dense"):
+        raw_hist = data["history"]
+
+    if mode in ("light_short", "strong_short"):
+        from doscope.cascades import SpecialistCascade
+
+        kind = "light" if mode == "light_short" else "strong"
+        _WORKER_CASCADE = SpecialistCascade(
+            kind,
+            specialists_dir=Path(specialists_dir) if specialists_dir else None,
+            assets_dir=Path(assets_dir) if assets_dir else None,
+            strong_weights=Path(strong_weights) if strong_weights else None,
+        )
+    elif mode in ("ewp", "dense"):
+        from doscope.model import frozen
+        from doscope.native import Native
+
+        _WORKER_PREP = Preprocessor(obs, labels, split("train"), raw_hist)
+        net = frozen(SEEDS[0])
         _WORKER_ENGINE = Native(net, mode)
     else:
         raise ValueError(f"Unsupported worker mode: {mode}")
 
+    # Pre-warm worker on one representative request per task pool (matching manuscript serving.py).
+    for pool in ("normal_short", "normal_context", "complex", "prefill", "decode"):
+        idx = next(i for i in plan["indices"] if labels[i]["pool"] == pool)
+        body = dict(
+            plan["template"],
+            seed=plan["seeds"][plan["indices"].index(idx)],
+            messages=[dict(role="user", content=obs[idx]["prompt_text"])],
+        )
+        _worker_predict(json.dumps(body, ensure_ascii=False).encode(), raw_hist[idx].tolist())
 
-def _worker_resources():
+
+def _worker_resources() -> dict:
     usage = resource.getrusage(resource.RUSAGE_SELF)
     return dict(
         pid=os.getpid(),
         cpu_user_s=usage.ru_utime,
         cpu_system_s=usage.ru_stime,
         rss_peak_kib=usage.ru_maxrss,
+        affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
     )
 
 
 def _worker_predict(raw: bytes, history_list: list[float]):
     entered = time.perf_counter_ns()
     body = json.loads(raw)
-    text = body["messages"][0]["content"]
     history = np.asarray(history_list, dtype=np.float64)
-    if _WORKER_MODE == "light_short":
-        lt = _WORKER_LIGHT
-        x_t = lt["tfidf"].transform(lt["vec"].transform(["\n".join(chunks(text))]))
-        c_prob = float(lt["cost"].predict_proba(x_t)[0, 1])
-        if c_prob > lt["c_thr"]:
-            pred = 2
-        else:
-            h_scaled = np.clip((history - lt["mu"]) / lt["sd"], -8.0, 8.0)[None, :]
-            p_prob = float(lt["pressure"].predict_proba(h_scaled)[0, 1])
-            pred = 1 if p_prob > lt["p_thr"] else 0
+    detail = None
+    if _WORKER_MODE in ("light_short", "strong_short"):
+        pred = int(_WORKER_CASCADE.predict(body, history, "short"))
+        d = _WORKER_CASCADE.last_detail
+        detail = dict(
+            cost_score=d.get("cost_score"),
+            pressure_score=d.get("pressure_score"),
+            cost_threshold=d.get("cost_threshold"),
+            pressure_threshold=d.get("pressure_threshold"),
+            pressure_skipped=d.get("pressure_skipped"),
+        )
     else:
+        text = body["messages"][0]["content"]
         parts = chunks(text)
         spans = [[_WORKER_PREP.vocab.get(x, 1) for x in tokens(part)] for part in parts]
         words = np.zeros((len(spans), max(1, max(map(len, spans)))), dtype=np.int64)
@@ -170,7 +154,7 @@ def _worker_predict(raw: bytes, history_list: list[float]):
         p = _WORKER_ENGINE.probability(words, _WORKER_PREP.normalize(history), _WORKER_CAL)
         pred = int(apply_calibration(p[None], _WORKER_CAL)[1][0])
     finished = time.perf_counter_ns()
-    return pred, entered, finished, _worker_resources()
+    return pred, entered, finished, detail, _worker_resources()
 
 
 class IngressEvents:
@@ -402,6 +386,16 @@ def audit_backend(trace: dict, records: list[dict]) -> dict:
     return dict(status="PASS", accepted=len(actual), forwarded=len(expected))
 
 
+def audit_trace_ids(clients: list[dict], trace: dict) -> dict:
+    client_ids = {c["trace_id"] for c in clients}
+    trace_ids = [r["trace_id"] for r in trace["traces"]]
+    if len(set(trace_ids)) != len(trace_ids):
+        raise ValueError("Duplicate trace_id recorded in gateway traces")
+    if not set(trace_ids).issubset(client_ids):
+        raise ValueError("Gateway recorded trace_id not issued by client")
+    return dict(status="PASS", issued=len(client_ids), observed=len(trace_ids))
+
+
 def causal_audit(trace: dict, service: str = "gateway") -> dict:
     state = BehaviorState()
     expected = {}
@@ -440,6 +434,9 @@ class GatewayServer:
         defense: bool = False,
         pin_cores: tuple[int, int] | None = None,
         queue_cap: int = 128,
+        specialists_dir: Path | None = None,
+        assets_dir: Path | None = None,
+        strong_weights: Path | None = None,
     ):
         if mode not in GATEWAY_MODES:
             raise ValueError(f"Unknown mode {mode!r}; expected one of {GATEWAY_MODES}")
@@ -464,20 +461,34 @@ class GatewayServer:
         self.legacy_net = None
         self.legacy_prep = None
         self.legacy_cal = None
+        self._shutdown_event: asyncio.Event | None = None
 
+        worker_core = None
         if pin_cores is not None and hasattr(os, "sched_setaffinity"):
-            os.sched_setaffinity(0, {pin_cores[0]})
-        worker_core = pin_cores[1] if pin_cores is not None else None
+            if mode in ("ewp", "dense", "light_short", "strong_short"):
+                # Match manuscript Gateway(Frontend): event loop on pin_cores[0], worker on pin_cores[1].
+                os.sched_setaffinity(0, {pin_cores[0]})
+                worker_core = pin_cores[1]
+            else:
+                # Match manuscript Plain(Frontend) (--cpuset-cpus C0,C1): shared 2-core budget.
+                os.sched_setaffinity(0, {pin_cores[0], pin_cores[1]})
 
-        if mode in ("ewp", "dense", "light_short"):
+        if mode in ("ewp", "dense", "light_short", "strong_short"):
             self.pool = ProcessPoolExecutor(
                 max_workers=1,
                 mp_context=multiprocessing.get_context("spawn"),
                 initializer=_worker_init,
-                initargs=(mode, worker_core),
+                initargs=(
+                    mode,
+                    worker_core,
+                    str(specialists_dir) if specialists_dir else None,
+                    str(assets_dir) if assets_dir else None,
+                    str(strong_weights) if strong_weights else None,
+                ),
             )
         elif mode == "legacy_dense":
             import torch
+            from doscope.model import frozen
 
             torch.set_num_threads(1)
             obs, labels = dataset()
@@ -485,24 +496,24 @@ class GatewayServer:
                 raw = data["history"]
             self.legacy_prep = Preprocessor(obs, labels, split("train"), raw)
             self.legacy_net = frozen(SEEDS[0])
-            plan = json.loads((INPUT / "cpu-inputs.json").read_text())
+            plan = json.loads((INPUT / "cpu-inputs.json").read_text(encoding="utf-8"))
             self.legacy_cal = {
                 "temperature": float(plan["temperature"]),
                 "attack_threshold": float(plan["attack_threshold"]),
             }
-            self.pool = ThreadPoolExecutor(max_workers=1)
+            self.pool = ThreadPoolExecutor(max_workers=2)
 
     def sign(self, meta: str, raw: bytes) -> str:
         return hmac.new(
             self.secret, meta.encode() + b"\n" + hashlib.sha256(raw).digest(), hashlib.sha256
         ).hexdigest()
 
-    def _legacy_predict(self, raw: bytes, history_list: list[float]):
+    def _legacy_predict(self, body: dict, history_list: list[float]):
         import torch
 
         entered = time.perf_counter_ns()
-        body = json.loads(raw)
-        parts = chunks(body["messages"][0]["content"])
+        text = "\n".join(m["content"] for m in body["messages"])
+        parts = chunks(text)
         spans = [[self.legacy_prep.vocab.get(x, 1) for x in tokens(part)] for part in parts]
         words = np.zeros((1, len(spans), max(1, max(map(len, spans)))), dtype=np.int64)
         for i, ids in enumerate(spans):
@@ -580,6 +591,8 @@ class GatewayServer:
         if not hmac.compare_digest(sig, self.sign(meta, raw)):
             return web.json_response({"error": "untrusted_internal_identity"}, status=403)
         context = json.loads(base64.b64decode(meta))
+        # Match manuscript Plain(Frontend): parse body on event loop for in-process modes.
+        body = json.loads(raw) if self.mode in ("no_detector", "legacy_dense") else None
         enqueued = time.perf_counter_ns()
         self.pending += 1
         self.inspections += 1
@@ -587,6 +600,7 @@ class GatewayServer:
         no_decision = False
         prediction = None
         entered = finished = None
+        branch_detail = None
         try:
             if self.mode != "no_detector":
                 if depth > self.queue_cap:
@@ -596,10 +610,16 @@ class GatewayServer:
                         loop = asyncio.get_running_loop()
                         if self.mode == "legacy_dense":
                             prediction, entered, finished = await loop.run_in_executor(
-                                self.pool, self._legacy_predict, raw, context["history"]
+                                self.pool, self._legacy_predict, body, context["history"]
                             )
                         else:
-                            prediction, entered, finished, self.worker_info = await loop.run_in_executor(
+                            (
+                                prediction,
+                                entered,
+                                finished,
+                                branch_detail,
+                                self.worker_info,
+                            ) = await loop.run_in_executor(
                                 self.pool, _worker_predict, raw, context["history"]
                             )
         finally:
@@ -625,6 +645,8 @@ class GatewayServer:
             rejected=rejected,
             forwarded=not rejected,
         )
+        if branch_detail is not None:
+            record["branch_detail"] = branch_detail
         self.traces.append(record)
         if rejected:
             return web.json_response({"error": "blocked_by_detector"}, status=429)
@@ -680,28 +702,41 @@ class GatewayServer:
             traces=self.traces,
             ingress_events=self.gateway.events.log,
             method=self.mode,
+            frontend_pid=os.getpid(),
+            frontend_affinity=(
+                sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+            ),
             detector_worker=self.worker_info,
         )
         self.traces = []
         self.gateway.events = IngressEvents(self.credentials)
         return web.json_response(values)
 
+    async def shutdown(self, request):
+        from aiohttp import web
+
+        if self._shutdown_event is not None:
+            self._shutdown_event.set()
+        return web.json_response({"stopping": True})
+
     async def start(self) -> tuple[int, int]:
         import aiohttp
         from aiohttp import web
 
-        if self.mode in ("ewp", "dense", "light_short"):
+        self._shutdown_event = asyncio.Event()
+        if self.mode in ("ewp", "dense", "light_short", "strong_short"):
             self.worker_info = await asyncio.get_running_loop().run_in_executor(
                 self.pool, _worker_resources
             )
         self.session = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(limit=512),
-            timeout=aiohttp.ClientTimeout(total=120),
+            timeout=aiohttp.ClientTimeout(total=300),
         )
         app = web.Application(client_max_size=2**22)
         app.router.add_post("/v1/chat/completions", self.inspect)
         app.router.add_get("/r/status", self.status)
         app.router.add_post("/r/reset", self.reset)
+        app.router.add_post("/r/shutdown", self.shutdown)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -720,7 +755,60 @@ class GatewayServer:
             self.pool.shutdown(wait=True)
 
 
-async def _drain(session, observer_port: int, timeout: float = 60.0) -> dict:
+def _frontend_subprocess_main(
+    mode: str,
+    credentials: dict[str, str],
+    secret: str,
+    backend_url: str,
+    defense: bool,
+    pin_cores: tuple[int, int] | None,
+    queue_cap: int,
+    specialists_dir: str | None,
+    assets_dir: str | None,
+    strong_weights: str | None,
+    root_dir: str,
+    ready_queue,
+) -> None:
+    """Entry point for the isolated Frontend subprocess (RawIngress + Observer + detector)."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["DOSCOPE_ROOT"] = root_dir
+    _raise_nofile_limit()
+
+    async def _serve():
+        server = GatewayServer(
+            mode,
+            credentials,
+            secret,
+            backend_url,
+            defense=defense,
+            pin_cores=pin_cores,
+            queue_cap=queue_cap,
+            specialists_dir=Path(specialists_dir) if specialists_dir else None,
+            assets_dir=Path(assets_dir) if assets_dir else None,
+            strong_weights=Path(strong_weights) if strong_weights else None,
+        )
+        gw_port, obs_port = await server.start()
+        aff = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+        ready_queue.put(("ready", gw_port, obs_port, os.getpid(), aff))
+        try:
+            await server._shutdown_event.wait()
+        finally:
+            await server.close()
+
+    try:
+        asyncio.run(_serve())
+    except BaseException as exc:
+        try:
+            ready_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+        except Exception:
+            pass
+        raise
+
+
+async def _drain(session, observer_port: int, timeout: float = 180.0) -> dict:
     import aiohttp
 
     start = time.monotonic()
@@ -728,7 +816,7 @@ async def _drain(session, observer_port: int, timeout: float = 60.0) -> dict:
     while time.monotonic() - start < timeout:
         async with session.get(
             f"http://127.0.0.1:{observer_port}/r/status",
-            timeout=aiohttp.ClientTimeout(total=5),
+            timeout=aiohttp.ClientTimeout(total=10),
         ) as r:
             val = await r.json()
         if any(val[k] for k in ("pending", "active_relays", "active_gateway", "active_inspections", "unresolved")):
@@ -736,19 +824,21 @@ async def _drain(session, observer_port: int, timeout: float = 60.0) -> dict:
         else:
             if quiet is None:
                 quiet = time.monotonic()
-            if time.monotonic() - quiet > 0.15:
+            if time.monotonic() - quiet > 0.2:
                 async with session.post(
                     f"http://127.0.0.1:{observer_port}/r/reset",
-                    timeout=aiohttp.ClientTimeout(total=15),
+                    timeout=aiohttp.ClientTimeout(total=30),
                 ) as r:
                     if r.status != 200:
                         raise RuntimeError("Gateway reset refused")
                     return await r.json()
-        await asyncio.sleep(0.03)
-    raise RuntimeError("Gateway did not drain before timeout")
+        await asyncio.sleep(0.05)
+    raise RuntimeError(f"Gateway did not drain before timeout ({timeout:.1f}s)")
 
 
-async def _send_one(session, event: dict, token: str, start: float, gateway_port: int, timeout: float = 30.0) -> dict:
+async def _send_one(
+    session, event: dict, token: str, start: float, gateway_port: int, timeout: float = 30.0
+) -> dict:
     import aiohttp
 
     await asyncio.sleep(max(0.0, start + event["offset_s"] - time.monotonic()))
@@ -779,8 +869,8 @@ async def _send_one(session, event: dict, token: str, start: float, gateway_port
 
 
 def _load_cohort() -> list[dict]:
-    plan = json.loads((INPUT / "cpu-inputs.json").read_text())
-    obs, _ = dataset()
+    plan = json.loads((INPUT / "cpu-inputs.json").read_text(encoding="utf-8"))
+    obs, labels = dataset()
     events = []
     for idx, seed in zip(plan["indices"], plan["seeds"], strict=True):
         row = obs[idx]
@@ -789,7 +879,7 @@ def _load_cohort() -> list[dict]:
             seed=seed,
             messages=[dict(role="user", content=row["prompt_text"])],
         )
-        events.append(dict(principal=row["principal_id"], body=body))
+        events.append(dict(principal=row["principal_id"], pool=labels[idx]["pool"], body=body))
     return events
 
 
@@ -801,19 +891,45 @@ async def run_gateway_benchmark(
     repeats: int = 3,
     defense: bool = False,
     pin_cores: tuple[int, int] | None = None,
+    client_timeout: float = 30.0,
+    drain_timeout: float | None = None,
+    specialists_dir: Path | None = None,
+    assets_dir: Path | None = None,
+    strong_weights: Path | None = None,
+    out_path: Path | None = None,
 ) -> list[dict]:
     """Run sustained open-loop gateway load test and return Table VIII style summary rows."""
     import aiohttp
 
+    _raise_nofile_limit()
     events = _load_cohort()
     principals = sorted({e["principal"] for e in events})
     credentials = {secrets.token_hex(24): p for p in principals}
     keys = {p: k for k, p in credentials.items()}
     secret = secrets.token_hex(32)
+    eff_drain_timeout = drain_timeout if drain_timeout is not None else max(180.0, float(seconds) * 6.0)
+
+    # Keep parent process (Client + NullBackend) off the 2-core Frontend/Detector budget when possible,
+    # matching the manuscript topology where the load generator + NullBackend run outside --cpuset-cpus.
+    orig_affinity = None
+    parent_affinity = None
+    if pin_cores is not None and hasattr(os, "sched_getaffinity"):
+        orig_affinity = os.sched_getaffinity(0)
+        host_cores = orig_affinity - set(pin_cores)
+        if host_cores:
+            os.sched_setaffinity(0, host_cores)
+        parent_affinity = sorted(os.sched_getaffinity(0))
+
+    # Pick one representative warmup request per task pool (5 pools total).
+    warm_pool_events = [
+        next(e for e in events if e["pool"] == pool)
+        for pool in ("normal_short", "normal_context", "complex", "prefill", "decode")
+    ]
 
     backend = NullBackend()
     backend_port = await backend.start(port=0)
     backend_url = f"http://127.0.0.1:{backend_port}/v1/chat/completions"
+    mp_ctx = multiprocessing.get_context("spawn")
 
     async def reset_backend(session):
         async with session.post(f"http://127.0.0.1:{backend_port}/null/reset") as r:
@@ -822,33 +938,55 @@ async def run_gateway_benchmark(
             return (await r.json())["records"]
 
     per_mode: dict[str, list[dict]] = {m: [] for m in modes}
+    run_order_log: list[dict] = []
     try:
         connector = aiohttp.TCPConnector(limit=1024)
         async with aiohttp.ClientSession(
-            connector=connector, timeout=aiohttp.ClientTimeout(total=60)
+            connector=connector, timeout=aiohttp.ClientTimeout(total=300)
         ) as session:
             for rep in range(repeats):
-                order = np.random.default_rng(2026103108 + rep).permutation(list(modes))
-                for mode in map(str, order):
-                    server = GatewayServer(
-                        mode,
-                        credentials,
-                        secret,
-                        backend_url,
-                        defense=defense,
-                        pin_cores=pin_cores,
+                order = [str(m) for m in np.random.default_rng(2026103108 + rep).permutation(list(modes))]
+                run_order_log.append(dict(repeat=rep, order=order))
+                for mode in order:
+                    ready_q = mp_ctx.Queue()
+                    proc = mp_ctx.Process(
+                        target=_frontend_subprocess_main,
+                        args=(
+                            mode,
+                            credentials,
+                            secret,
+                            backend_url,
+                            defense,
+                            pin_cores,
+                            128,
+                            str(specialists_dir) if specialists_dir else None,
+                            str(assets_dir) if assets_dir else None,
+                            str(strong_weights) if strong_weights else None,
+                            str(ROOT),
+                            ready_q,
+                        ),
                     )
-                    gw_port, obs_port = await server.start()
+                    proc.start()
+                    obs_port = None
                     try:
-                        await _drain(session, obs_port)
+                        msg = await asyncio.to_thread(ready_q.get, True, 180.0)
+                        if msg[0] != "ready":
+                            raise RuntimeError(f"Frontend failed to start for mode={mode}: {msg[1]}")
+                        _, gw_port, obs_port, _fe_pid, _fe_aff = msg
+
+                        await _drain(session, obs_port, timeout=eff_drain_timeout)
                         await reset_backend(session)
-                        # Warmup 8 requests so worker JIT/caches settle.
-                        warm = [dict(e, offset_s=i * 0.02) for i, e in enumerate(events[:8])]
+
+                        # Warmup 5 representative requests (one per task pool) and reset state cleanly.
+                        warm = [dict(e, offset_s=i * 0.05) for i, e in enumerate(warm_pool_events)]
                         t_warm = time.monotonic()
                         await asyncio.gather(
-                            *(_send_one(session, e, keys[e["principal"]], t_warm, gw_port) for e in warm)
+                            *(
+                                _send_one(session, e, keys[e["principal"]], t_warm, gw_port, timeout=client_timeout)
+                                for e in warm
+                            )
                         )
-                        await _drain(session, obs_port)
+                        await _drain(session, obs_port, timeout=eff_drain_timeout)
                         await reset_backend(session)
 
                         total_issued = rate * seconds
@@ -859,13 +997,20 @@ async def run_gateway_benchmark(
                         start_ns = time.perf_counter_ns()
                         start_mono = time.monotonic()
                         clients = await asyncio.gather(
-                            *(_send_one(session, e, keys[e["principal"]], start_mono, gw_port) for e in offered)
+                            *(
+                                _send_one(
+                                    session, e, keys[e["principal"]], start_mono, gw_port, timeout=client_timeout
+                                )
+                                for e in offered
+                            )
                         )
-                        trace = await _drain(session, obs_port)
+                        trace = await _drain(session, obs_port, timeout=eff_drain_timeout)
+                        elapsed_s = time.monotonic() - start_mono
                         accepted = await reset_backend(session)
 
-                        causal_audit(trace)
-                        audit_backend(trace, accepted)
+                        causal = causal_audit(trace)
+                        backend_audit = audit_backend(trace, accepted)
+                        id_audit = audit_trace_ids(clients, trace)
 
                         traces = trace["traces"]
                         inspected = [r for r in traces if r["start_ns"] is not None]
@@ -873,39 +1018,170 @@ async def run_gateway_benchmark(
                             start_ns <= r["decision_ns"] < start_ns + round(seconds * 1e9)
                             for r in inspected
                         )
-                        latencies_ms = [(r["decision_ns"] - r["arrival_ns"]) * 1e-6 for r in inspected]
-                        timely = sum(ms <= 50.0 for ms in latencies_ms)
+                        all_lat_ms = [(r["decision_ns"] - r["arrival_ns"]) * 1e-6 for r in traces]
+                        insp_lat_ms = [(r["decision_ns"] - r["arrival_ns"]) * 1e-6 for r in inspected]
+                        queue_ms = [(r["start_ns"] - r["enqueue_ns"]) * 1e-6 for r in inspected]
+                        compute_ms = [(r["finish_ns"] - r["start_ns"]) * 1e-6 for r in inspected]
+                        timely = sum(ms <= 50.0 for ms in insp_lat_ms)
+                        no_decisions = sum(bool(r["no_decision"]) for r in traces)
+                        rejected_cnt = sum(bool(r["rejected"]) for r in traces)
+                        forwarded_cnt = sum(bool(r["forwarded"]) for r in traces)
+
+                        # Keep up to 10 sample cascade branch details for offline audit spot checks.
+                        branch_samples = [
+                            dict(
+                                request_id=r["request_id"],
+                                prediction=r["prediction"],
+                                **r["branch_detail"],
+                            )
+                            for r in inspected
+                            if "branch_detail" in r
+                        ][:10]
+
                         per_mode[mode].append(
                             dict(
+                                repeat=rep,
                                 issued=total_issued,
+                                elapsed_s=elapsed_s,
+                                actual_arrivals=len(traces),
                                 inspected=len(inspected),
                                 in_window=in_window,
-                                timely=timely,
-                                p95_ms=float(np.quantile(latencies_ms, 0.95)) if latencies_ms else float("nan"),
+                                timely_50ms=timely,
+                                no_decisions=no_decisions,
+                                rejected=rejected_cnt,
+                                forwarded=forwarded_cnt,
+                                backend_accepted=len(accepted),
+                                http_200=sum(c["status"] == 200 for c in clients),
+                                http_429=sum(c["status"] == 429 for c in clients),
+                                other_http=sum(
+                                    c["status"] is not None and c["status"] not in (200, 429) for c in clients
+                                ),
+                                client_timeouts=sum(bool(c["timeout"]) for c in clients),
+                                client_transport_errors=sum(bool(c["error_type"]) for c in clients),
                                 client_errors=sum(bool(c["error_type"] or c["timeout"]) for c in clients),
+                                p95_ms=(
+                                    float(np.quantile(insp_lat_ms, 0.95))
+                                    if (mode != "no_detector" and insp_lat_ms)
+                                    else None
+                                ),
+                                forwarding_p95_ms=float(np.quantile(all_lat_ms, 0.95)) if all_lat_ms else None,
+                                queue_p95_ms=float(np.quantile(queue_ms, 0.95)) if queue_ms else None,
+                                compute_p95_ms=float(np.quantile(compute_ms, 0.95)) if compute_ms else None,
+                                causal_audit=causal,
+                                backend_audit=backend_audit,
+                                id_audit=id_audit,
+                                frontend_pid=trace.get("frontend_pid"),
+                                frontend_affinity=trace.get("frontend_affinity"),
+                                detector_worker=trace.get("detector_worker"),
+                                branch_samples=branch_samples,
                             )
                         )
                     finally:
-                        await server.close()
+                        if obs_port is not None:
+                            try:
+                                async with session.post(
+                                    f"http://127.0.0.1:{obs_port}/r/shutdown",
+                                    timeout=aiohttp.ClientTimeout(total=10),
+                                ):
+                                    pass
+                            except Exception:
+                                pass
+                        await asyncio.to_thread(proc.join, 30.0)
+                        if proc.is_alive():
+                            proc.terminate()
+                            await asyncio.to_thread(proc.join, 10.0)
+                        ready_q.close()
     finally:
         await backend.close()
+        if orig_affinity is not None and hasattr(os, "sched_setaffinity"):
+            os.sched_setaffinity(0, orig_affinity)
 
     rows = []
     for mode in modes:
         runs = per_mode[mode]
         total_issued = sum(r["issued"] for r in runs)
-        decisions_s = sum(r["in_window"] for r in runs) / (seconds * repeats)
-        within_50 = 100.0 * sum(r["timely"] for r in runs) / total_issued
-        coverage = 100.0 * sum(r["inspected"] for r in runs) / total_issued
-        p95 = float(np.mean([r["p95_ms"] for r in runs])) if runs else float("nan")
-        rows.append(
-            dict(
-                mode=mode,
-                decisions_per_s=decisions_s,
-                within_50ms_pct=within_50,
-                coverage_pct=coverage,
-                p95_ms=p95,
-                client_errors=sum(r["client_errors"] for r in runs),
+        total_arrivals = sum(r["actual_arrivals"] for r in runs)
+        total_accepted = sum(r["backend_accepted"] for r in runs)
+        total_no_dec = sum(r["no_decisions"] for r in runs)
+        total_timeouts = sum(r["client_timeouts"] for r in runs)
+        total_transport = sum(r["client_transport_errors"] for r in runs)
+        total_rejected = sum(r["rejected"] for r in runs)
+        fwd_p95_vals = [r["forwarding_p95_ms"] for r in runs if r["forwarding_p95_ms"] is not None]
+        fwd_p95 = float(np.mean(fwd_p95_vals)) if fwd_p95_vals else None
+
+        if mode == "no_detector":
+            rows.append(
+                dict(
+                    mode=mode,
+                    issued=total_issued,
+                    actual_arrivals=total_arrivals,
+                    inspected=None,
+                    in_window=None,
+                    timely_50ms=None,
+                    no_decisions=total_no_dec,
+                    rejected=total_rejected,
+                    backend_accepted=total_accepted,
+                    decisions_per_s=None,
+                    within_50ms_pct=None,
+                    coverage_pct=None,
+                    p95_ms=None,
+                    forwarding_p95_ms=fwd_p95,
+                    queue_p95_ms=None,
+                    compute_p95_ms=None,
+                    client_timeouts=total_timeouts,
+                    client_transport_errors=total_transport,
+                    client_errors=total_timeouts + total_transport,
+                    per_repeat=runs,
+                )
             )
+        else:
+            p95_vals = [r["p95_ms"] for r in runs if r["p95_ms"] is not None]
+            q_vals = [r["queue_p95_ms"] for r in runs if r["queue_p95_ms"] is not None]
+            c_vals = [r["compute_p95_ms"] for r in runs if r["compute_p95_ms"] is not None]
+            total_insp = sum(r["inspected"] for r in runs)
+            total_inw = sum(r["in_window"] for r in runs)
+            total_timely = sum(r["timely_50ms"] for r in runs)
+            rows.append(
+                dict(
+                    mode=mode,
+                    issued=total_issued,
+                    actual_arrivals=total_arrivals,
+                    inspected=total_insp,
+                    in_window=total_inw,
+                    timely_50ms=total_timely,
+                    no_decisions=total_no_dec,
+                    rejected=total_rejected,
+                    backend_accepted=total_accepted,
+                    decisions_per_s=total_inw / (seconds * repeats),
+                    within_50ms_pct=100.0 * total_timely / total_issued,
+                    coverage_pct=100.0 * total_insp / total_issued,
+                    p95_ms=float(np.mean(p95_vals)) if p95_vals else float("nan"),
+                    forwarding_p95_ms=fwd_p95,
+                    queue_p95_ms=float(np.mean(q_vals)) if q_vals else None,
+                    compute_p95_ms=float(np.mean(c_vals)) if c_vals else None,
+                    client_timeouts=total_timeouts,
+                    client_transport_errors=total_transport,
+                    client_errors=total_timeouts + total_transport,
+                    per_repeat=runs,
+                )
+            )
+
+    if out_path is not None:
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(
+            architecture="separate_frontend_subprocess",
+            rate=rate,
+            seconds=seconds,
+            repeats=repeats,
+            defense=defense,
+            pin_cores=list(pin_cores) if pin_cores is not None else None,
+            parent_affinity=parent_affinity,
+            client_timeout_s=client_timeout,
+            drain_timeout_s=eff_drain_timeout,
+            queue_cap=128,
+            run_order=run_order_log,
+            summary=rows,
         )
+        dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return rows

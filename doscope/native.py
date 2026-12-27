@@ -1,5 +1,7 @@
 """Native CPU projection, using either dense convolutions or frozen EWP tables."""
 
+from __future__ import annotations
+
 import ctypes
 import platform
 import shutil
@@ -64,6 +66,7 @@ class Native:
             raise ValueError("Requires a fitted DoScope model and a fixed kernel mode")
         self.mode = mode
         self.model = model.eval()
+        self.rechecks = 0
         self.w = {
             k: np.array(v.detach().cpu().numpy(), dtype=np.float32, order="C", copy=True)
             for k, v in model.state_dict().items()
@@ -82,6 +85,7 @@ class Native:
                 np.stack([self.w["word_embedding.weight"] @ kernel for kernel in block])
                 for block in self.dense_kernels
             ]
+        self.table_bytes = int(sum(t.nbytes for t in self.tables))
         if self.w["word_embedding.weight"].shape[1] != 48 or any(
             self.w[f"word_convolutions.{j}.weight"].shape != (32, 48, k)
             for j, k in enumerate((3, 5))
@@ -150,6 +154,7 @@ class Native:
             np.diff(np.sort(p)[-2:])[0] <= 1e-4
             or abs(q[1:].sum() - calibration["attack_threshold"]) <= 1e-4
         ):
+            self.rechecks += 1
             with torch.inference_mode():
                 return (
                     self.model(

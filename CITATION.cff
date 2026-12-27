@@ -1,13 +1,11 @@
 cff-version: 1.2.0
 message: >-
   If you use DoScope-Bench code, pretrained weights, or controlled dataset
-  bundles, please cite this repository and the associated Zenodo dataset record.
-  Full author list, venue, and final bibliographic metadata will be updated upon
-  manuscript acceptance.
+  bundles, please cite this repository and the associated paper/Zenodo record.
 title: "DoScope-Bench: Unified Request-Level Detection of Dual-Vector DoS in LLM Services"
 type: software
-version: "1.0.0"
-date-released: "2026-12-26"
+version: "1.0.1"
+date-released: "2026-12-27"
 license: MIT
 repository-code: "https://github.com/qy201706/DoScope-Bench"
 url: "https://github.com/qy201706/DoScope-Bench"
@@ -15,6 +13,16 @@ doi: "10.5281/zenodo.25655955"
 authors:
   - given-names: Yi
     family-names: Qing
+  - given-names: Kai
+    family-names: Zhong
+  - given-names: Xu
+    family-names: Zhou
+  - given-names: Wenqiang
+    family-names: Jin
+  - given-names: Zhibang
+    family-names: Yang
+  - given-names: Kenli
+    family-names: Li
 keywords:
   - LLM security
   - Denial-of-Service
@@ -23,12 +31,21 @@ keywords:
   - benchmark
   - dual-vector DoS
 preferred-citation:
-  type: unpublished
+  type: article
   title: "Unified Request-Level Detection of Dual-Vector DoS in LLM Services"
   authors:
     - given-names: Yi
       family-names: Qing
+    - given-names: Kai
+      family-names: Zhong
+    - given-names: Xu
+      family-names: Zhou
+    - given-names: Wenqiang
+      family-names: Jin
+    - given-names: Zhibang
+      family-names: Yang
+    - given-names: Kenli
+      family-names: Li
   year: 2026
-  notes: "Preprint / under review. Full author list and publication venue will be updated upon acceptance."
   url: "https://github.com/qy201706/DoScope-Bench"
   doi: "10.5281/zenodo.25655955"

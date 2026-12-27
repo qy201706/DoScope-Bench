@@ -1,5 +1,0 @@
-# CPU-only PyTorch is sufficient for evaluate, verify-native, verify-projection, and time-native.
-# On Linux without a GPU, install CPU wheels first to avoid downloading CUDA libraries:
-#   pip install torch --index-url https://download.pytorch.org/whl/cpu
--r requirements.txt
-torch>=2.5,<3.0

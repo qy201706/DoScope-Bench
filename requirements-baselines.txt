@@ -1,3 +1,0 @@
--r requirements-model.txt
-transformers>=4.48
-tokenizers>=0.20

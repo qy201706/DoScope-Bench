@@ -7,7 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  unit-tests:
+  minimal-install:
+    name: Minimal install (no PyTorch, no data)
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -19,21 +20,65 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install CPU PyTorch and package dependencies
+      - name: Install minimal package dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.5,<3.0"
-          python -m pip install -e ".[gateway,wire]"
+          python -m pip install -e .
+          python -m pip check
 
-      - name: Run data-free unit, C++ kernel, gateway, and wire tests
+      - name: Confirm PyTorch is absent
+        run: |
+          python -c 'import importlib.util as u; assert u.find_spec("torch") is None, "torch should not be installed"'
+
+      - name: Run CLI help, data-free unit tests, and synthetic walkthrough
         env:
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
         run: |
+          python -m doscope --help
           python -m unittest discover -s tests -p "test_unit.py" -v
+          python examples/synthetic_walkthrough.py
 
-      - name: Verify CLI help and graceful skip when Zenodo bundle is absent
+      - name: Verify clean failure when core bundle is missing and explicit integration skip
+        run: |
+          if python -m doscope verify; then
+            echo "Expected non-zero exit when core bundle is missing"
+            exit 1
+          fi
+          python -m unittest discover -s tests -p "test_release.py" -v
+
+  full-cpu-install:
+    name: Locked CPU install (PyTorch + C++17 native + gateway + wire)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install locked CPU PyTorch and optional dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.0
+          python -m pip install -r requirements.txt -e ".[gateway,wire]"
+          python -m pip check
+
+      - name: Run all unit, PyTorch, C++17 native, gateway, and wire tests (zero skips)
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          DOSCOPE_STRICT_UNIT_TESTS: "1"
+        run: |
+          python -m unittest discover -s tests -p "test_unit.py" -v
+          python examples/synthetic_walkthrough.py
+
+      - name: Verify CLI help and explicit skip reason when controlled Zenodo bundle is absent
         run: |
           python -m doscope --help
           python -m unittest discover -s tests -p "test_release.py" -v

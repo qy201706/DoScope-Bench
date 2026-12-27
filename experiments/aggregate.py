@@ -1,5 +1,7 @@
 """Fixed manuscript endpoints. Per-fit and per-request records stay internal."""
 
+from __future__ import annotations
+
 import csv
 from pathlib import Path
 from statistics import mean, stdev
@@ -27,6 +29,8 @@ COLUMNS = ("auroc", "f1", "benign_fpr", "macro_f1", "pressure_recall", "cost_rec
 FAMILIES = ("Pressure", "Prefill", "AutoDoS", "OverThink", "ReasoningBomb", "ThinkTrap")
 WORKFLOWS = ("Single", "D1", "D2")
 SEEDS = set(range(2026102601, 2026102606))
+GATEWAY_FULL_MODES = ("no_detector", "ewp", "dense", "legacy_dense", "light_short", "strong_short")
+GATEWAY_RATES = (10, 50, 200)
 
 
 def read(name):
@@ -140,6 +144,96 @@ def _gateway():
     return result
 
 
+def gateway_full_summary(path: Path | None = None) -> list[dict]:
+    """Aggregate all 54 archived gateway cells (6 modes x 3 rates x 3 repeats = 140,400 issued).
+
+    Reads paper/inputs/gateway-full.csv (from DoScope-Bench-supplement-v1.0.1.tar.gz) when present.
+    """
+    src = path if path is not None else INPUT / "gateway-full.csv"
+    if not src.is_file():
+        raise FileNotFoundError(
+            f"Full 54-cell gateway archive not found at {src}. "
+            "Unpack DoScope-Bench-supplement-v1.0.1.tar.gz to verify all 10/50/200 rps cells."
+        )
+    with src.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    if len(rows) != 54:
+        raise ValueError(f"Expected 54 gateway archive cells; got {len(rows)}")
+    keys = [(r["method"], int(r["offered_rps"]), int(r["repeat"])) for r in rows]
+    if len(set(keys)) != 54:
+        raise ValueError("Duplicate (method, offered_rps, repeat) cell in gateway-full.csv")
+    total_issued = sum(int(r["issued"]) for r in rows)
+    if total_issued != 140400:
+        raise ValueError(f"Expected 140,400 total issued requests; got {total_issued}")
+
+    out: list[dict] = []
+    for rate in GATEWAY_RATES:
+        expected_per_mode = rate * 30 * 3
+        for mode in GATEWAY_FULL_MODES:
+            group = [r for r in rows if r["method"] == mode and int(r["offered_rps"]) == rate]
+            if len(group) != 3 or {int(r["repeat"]) for r in group} != {0, 1, 2}:
+                raise ValueError(f"Incomplete repeats for mode={mode}, rate={rate}")
+            issued = sum(int(r["issued"]) for r in group)
+            if issued != expected_per_mode:
+                raise ValueError(f"Issued mismatch for {mode}@{rate}: {issued} != {expected_per_mode}")
+            duration_s = sum(float(r["measurement_s"]) for r in group)
+            arrivals = sum(int(r["actual_arrivals"]) for r in group)
+            inspections = sum(int(r["inspections"]) for r in group)
+            in_window = sum(int(r["inspections_completed_in_issue_window"]) for r in group)
+            timely = sum(int(r["timely_50ms"]) for r in group)
+            no_decisions = sum(int(r["no_decisions"]) for r in group)
+            timeouts = sum(int(r["client_timeouts"]) for r in group)
+            errors = sum(int(r["client_errors"]) for r in group)
+            acks = sum(int(r["complete_null_acks"]) for r in group)
+            if mode == "no_detector":
+                out.append(
+                    dict(
+                        method=mode,
+                        offered_rps=rate,
+                        issued=issued,
+                        actual_arrivals=arrivals,
+                        complete_null_acks=acks,
+                        inspections=None,
+                        in_window=None,
+                        timely_50ms=None,
+                        no_decisions=no_decisions,
+                        client_timeouts=timeouts,
+                        client_errors=errors,
+                        decisions_per_s=None,
+                        within_50ms_pct=None,
+                        coverage_pct=None,
+                        p95_ms=None,
+                        forwarding_p95_ms=mean(float(r["all_gateway_decision_ms_p95"]) for r in group),
+                        queue_p95_ms=None,
+                        compute_p95_ms=None,
+                    )
+                )
+            else:
+                out.append(
+                    dict(
+                        method=mode,
+                        offered_rps=rate,
+                        issued=issued,
+                        actual_arrivals=arrivals,
+                        complete_null_acks=acks,
+                        inspections=inspections,
+                        in_window=in_window,
+                        timely_50ms=timely,
+                        no_decisions=no_decisions,
+                        client_timeouts=timeouts,
+                        client_errors=errors,
+                        decisions_per_s=in_window / duration_s,
+                        within_50ms_pct=100.0 * timely / issued,
+                        coverage_pct=100.0 * inspections / issued,
+                        p95_ms=mean(float(r["inspected_gateway_decision_ms_p95"]) for r in group),
+                        forwarding_p95_ms=mean(float(r["all_gateway_decision_ms_p95"]) for r in group),
+                        queue_p95_ms=mean(float(r["detector_queue_ms_p95"]) for r in group),
+                        compute_p95_ms=mean(float(r["detector_compute_ms_p95"]) for r in group),
+                    )
+                )
+    return out
+
+
 def tables():
     by_method = _classification()
 
@@ -211,8 +305,27 @@ def write_tables(folder):
             csv.writer(f).writerows(data)
 
 
-def completion():
-    """Section III-C uses 77 paired requests per condition from 78 issued."""
+def completion(all78: bool | None = None):
+    """Section III-C mean completion time per workload condition.
+
+    When `paper/inputs/completion-all78.csv` (from DoScope-Bench-supplement-v1.0.1.tar.gz)
+    is present and `all78` is not False, computes the revised-manuscript all-78 (`method=None`,
+    26+26+26) means (24.34 / 31.95 / 35.63 / 46.40 s). When only the v1.0.0 core bundle is
+    present (or `all78=False`), computes the frozen v1.0.0 77-paired-request means
+    (24.31 / 31.97 / 35.62 / 46.42 s).
+    """
+    use_all78 = (INPUT / "completion-all78.csv").is_file() if all78 is None else bool(all78)
+    if use_all78:
+        data = read("completion-all78.csv")
+        values = {}
+        for key in ("B", "F", "LP", "MIX"):
+            rows = [r for r in data if r["condition"] == key]
+            n = sum(int(r["requests"]) for r in rows)
+            if n != 78 or len(rows) != 3:
+                raise ValueError("Unmatched all-78 completion times")
+            values[key] = sum(float(r["seconds"]) for r in rows) / n
+        return values
+
     data = read("completion.csv")
     values = {}
     for key in ("B", "F", "LP", "MIX"):

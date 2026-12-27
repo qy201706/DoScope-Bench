@@ -38,6 +38,9 @@ def export(fig, width, path):
         raise ValueError(f"Graphic content extends past the fixed width of {path.name}")
     bbox = Bbox.from_extents(0, extent.y0 - 0.017, width, extent.y1 + TOP_PADDING)
     fig.savefig(path, bbox_inches=bbox, metadata={"CreationDate": None}, facecolor="white")
+    preview_dir = path.parent.parent / "previews"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(preview_dir / f"{path.stem}.png", dpi=300, bbox_inches=bbox, facecolor="white")
     plt.close(fig)
 
 

@@ -1,7 +1,8 @@
 """Causal PCAP-to-feature extraction reference matching data/features/inputs.npz.
 
 Reconstructs ingress HTTP/1.1 requests strictly up to each request's last captured body
-packet (zero future or response packets), then computes:
+packet (zero future or response packets), enforcing unique non-null request IDs, exact
+full-set ID equality, and prompt body equality, then computes:
   - Exosphere: last 500 ingress packets (IAT / length normalized, 1000-dim float32)
   - LUCID: first 10 connection packets x 11 transport fields (float32)
   - TrafficFormer byte view: first 10 connection packets x 64 identity-masked bytes (uint8)
@@ -11,7 +12,8 @@ packet (zero future or response packets), then computes:
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import io
 import ipaddress
@@ -85,7 +87,13 @@ def _decode_frame(frame: bytes, link: int):
 
 def read_ingress_packets(path: Path, dport: int = 18081) -> list[dict]:
     """Read client-to-observer ingress TCP packets and mask capture-specific identity fields."""
-    import dpkt
+    try:
+        import dpkt
+    except ImportError as exc:
+        raise RuntimeError(
+            "PCAP extraction requires `dpkt` (and `zstandard` for .pcap.zst). "
+            "Install with: pip install -e '.[wire]'"
+        ) from exc
 
     raw_bytes = _read_pcap_bytes(path)
     stream = io.BytesIO(raw_bytes)
@@ -242,25 +250,56 @@ def reconstruct_http_requests(packets: list[dict]) -> tuple[list[dict], list[dic
     return sorted(requests, key=lambda r: r["body_ready_unix_s"]), issues
 
 
-def extract_wire_episode(pcap_path: Path, request_rows: list[tuple[int, dict]], *, dport: int = 18081) -> dict:
-    """Extract Exosphere, LUCID, and TrafficFormer byte-view arrays for one window PCAP."""
+def extract_wire_episode(
+    pcap_path: Path,
+    request_rows: list[tuple[int, dict]],
+    *,
+    dport: int = 18081,
+    expected_cutoffs: dict[str, int] | None = None,
+) -> dict:
+    """Extract Exosphere, LUCID, and TrafficFormer byte-view arrays for one window PCAP.
+
+    Enforces unique non-null request IDs, exact full-set equality against observations.parquet,
+    exact prompt body matching, and optional cutoff packet ID verification.
+    """
     packets = read_ingress_packets(pcap_path, dport=dport)
     wire, issues = reconstruct_http_requests(packets)
     if issues:
         raise ValueError(f"HTTP reconstruction failed for {pcap_path.name}: {issues[:3]}")
+
+    wire_ids = [r["request_id"] for r in wire]
+    if any(rid is None for rid in wire_ids):
+        raise ValueError(f"PCAP {pcap_path.name} contains reconstructed request with null request_id")
+    if len(set(wire_ids)) != len(wire_ids):
+        raise ValueError(f"PCAP {pcap_path.name} contains duplicate request_id values")
+
     by_id = {r["request_id"]: r for r in wire}
     expected_ids = {row["request_id"] for _, row in request_rows}
-    if not expected_ids.issubset(by_id):
+    if set(by_id) != expected_ids:
         missing = sorted(expected_ids - set(by_id))
-        raise ValueError(f"PCAP {pcap_path.name} missing {len(missing)} request IDs: {missing[:3]}")
+        extra = sorted(set(by_id) - expected_ids)
+        raise ValueError(
+            f"PCAP {pcap_path.name} request_id set mismatch: "
+            f"missing={len(missing)} ({missing[:3]}), extra={len(extra)} ({extra[:3]})"
+        )
 
     by_packet = {p["packet_id"]: j for j, p in enumerate(packets)}
     tcp_tag = int(hashlib.sha256(b"TCP").hexdigest(), 16) % 10**8
     indices, exosphere, lucid, traffic_bytes, cutoffs = [], [], [], [], []
 
     for index, row in request_rows:
-        w = by_id[row["request_id"]]
+        rid = row["request_id"]
+        w = by_id[rid]
+        msgs = w["body"].get("messages", [])
+        wire_prompt = msgs[0]["content"] if msgs else None
+        if wire_prompt != row["prompt_text"]:
+            raise ValueError(f"Prompt body mismatch for request_id={rid} in {pcap_path.name}")
         cutoff = max(w["packet_ids"])
+        if expected_cutoffs is not None and rid in expected_cutoffs and cutoff != expected_cutoffs[rid]:
+            raise ValueError(
+                f"Cutoff packet_id mismatch for {rid} in {pcap_path.name}: "
+                f"got {cutoff}, expected {expected_cutoffs[rid]}"
+            )
         current = by_packet[cutoff]
         visible = packets[max(0, current - 499) : current + 1]
         if any(p["packet_id"] > cutoff for p in visible):
@@ -309,14 +348,17 @@ def extract_wire_episode(pcap_path: Path, request_rows: list[tuple[int, dict]], 
         lucid=np.asarray(lucid, dtype=np.float32),
         traffic_bytes=np.asarray(traffic_bytes, dtype=np.uint8),
         cutoffs=np.asarray(cutoffs, dtype=np.int64),
-        packets=packets,
-        wire_by_id=by_id,
     )
 
 
 def extract_nfstream_from_prefix(prefix_pcap: Path, index_rows: list[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray]:
     """Extract 19 src2dst NFStreamer features from a remapped request-prefix PCAP."""
-    from nfstream import NFStreamer
+    try:
+        from nfstream import NFStreamer
+    except ImportError as exc:
+        raise RuntimeError(
+            "NFStreamer extraction requires `nfstream>=6.5` (install `pip install -e '.[wire-nfstream]'`)."
+        ) from exc
 
     raw_bytes = _read_pcap_bytes(prefix_pcap)
     with tempfile.NamedTemporaryFile(suffix=".pcap") as tmp:
@@ -384,6 +426,17 @@ def _resolve_pcap_dir(explicit: Path | None, kind: str) -> Path:
     return ROOT / f"pcaps/{kind}"
 
 
+def _extract_episode_task(task: tuple[str, Path, list[tuple[int, dict]], dict[str, int] | None]) -> tuple[str, dict]:
+    ep, candidate, rows, cutoffs = task
+    return ep, extract_wire_episode(candidate, rows, expected_cutoffs=cutoffs)
+
+
+def _extract_nfstream_task(task: tuple[str, Path, list[tuple[int, int]]]) -> tuple[str, np.ndarray, np.ndarray]:
+    ep, cand, rows = task
+    ni, nv = extract_nfstream_from_prefix(cand, rows)
+    return ep, ni, nv
+
+
 def extract_wire(
     *,
     pcap_dir: Path | None = None,
@@ -393,8 +446,12 @@ def extract_wire(
     verify: bool = False,
     with_nfstream: bool = False,
     with_trafficformer: bool = False,
+    workers: int = 1,
 ) -> dict:
     """Run causal PCAP extraction on one episode or all 316 episodes, optionally verifying inputs.npz."""
+    if workers < 1:
+        raise ValueError(f"--workers must be >= 1; got {workers}")
+
     obs, _ = dataset()
     by_episode: dict[str, list[tuple[int, dict]]] = defaultdict(list)
     for i, row in enumerate(obs):
@@ -406,8 +463,16 @@ def extract_wire(
             raise ValueError(f"Unknown episode_id: {ep}")
 
     raw_root = _resolve_pcap_dir(pcap_dir, "raw")
-    n_selected = sum(len(by_episode[ep]) for ep in selected_episodes)
-    all_idx, all_exo, all_luc, all_tb = [], [], [], []
+    pref_root = _resolve_pcap_dir(prefix_dir, "prefix")
+    idx_file = pref_root.parent / "prefix-index.parquet"
+    cutoffs_by_ep: dict[str, dict[str, int]] = defaultdict(dict)
+    pref_table = None
+    if idx_file.is_file():
+        pref_table = pq.read_table(idx_file).to_pylist()
+        for r in pref_table:
+            cutoffs_by_ep[r["episode_id"]][r["request_id"]] = int(r["cutoff_packet_id"])
+
+    tasks = []
     for ep in selected_episodes:
         candidate = raw_root / f"{ep}.pcap.zst"
         if not candidate.is_file():
@@ -417,38 +482,60 @@ def extract_wire(
                 f"Raw PCAP not found for {ep} under {raw_root}. "
                 "Unpack DoScope-Bench-pcaps-raw-v1.0.0.tar.gz from Zenodo or pass --pcap-dir."
             )
-        res = extract_wire_episode(candidate, by_episode[ep])
-        all_idx.append(res["indices"])
-        all_exo.append(res["exosphere"])
-        all_luc.append(res["lucid"])
-        all_tb.append(res["traffic_bytes"])
+        tasks.append((ep, candidate, by_episode[ep], cutoffs_by_ep.get(ep)))
 
-    idx = np.concatenate(all_idx)
-    exosphere = np.concatenate(all_exo)
-    lucid = np.concatenate(all_luc)
-    traffic_bytes = np.concatenate(all_tb)
+    if workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_extract_episode_task, tasks))
+    else:
+        results = [_extract_episode_task(t) for t in tasks]
+
+    verified_eps = [ep for ep, _ in results]
+    if verified_eps != selected_episodes or len(set(verified_eps)) != len(selected_episodes):
+        raise RuntimeError("Episode coverage mismatch during wire extraction")
+
+    n_selected = sum(len(by_episode[ep]) for ep in selected_episodes)
+    idx = np.concatenate([res["indices"] for _, res in results])
+    exosphere = np.concatenate([res["exosphere"] for _, res in results])
+    lucid = np.concatenate([res["lucid"] for _, res in results])
+    traffic_bytes = np.concatenate([res["traffic_bytes"] for _, res in results])
+    if len(idx) != n_selected or len(set(idx.tolist())) != n_selected:
+        raise RuntimeError("Request coverage mismatch during wire extraction")
     outputs = dict(indices=idx, exosphere=exosphere, lucid=lucid, traffic_bytes=traffic_bytes)
 
     if with_nfstream:
-        pref_root = _resolve_pcap_dir(prefix_dir, "prefix")
-        idx_file = pref_root.parent / "prefix-index.parquet"
-        if not idx_file.is_file():
-            raise FileNotFoundError(f"prefix-index.parquet not found next to {pref_root}")
-        pref_table = pq.read_table(idx_file).to_pylist()
+        if pref_table is None:
+            raise FileNotFoundError(
+                f"prefix-index.parquet not found next to {pref_root}. "
+                "Unpack DoScope-Bench-pcaps-prefix-v1.0.0.tar.gz or pass --prefix-dir."
+            )
         rid_to_row = {row["request_id"]: i for i, row in enumerate(obs)}
         by_ep_port: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        selected_set = set(selected_episodes)
         for r in pref_table:
-            if r["episode_id"] in selected_episodes:
+            if r["episode_id"] in selected_set:
                 by_ep_port[r["episode_id"]].append((rid_to_row[r["request_id"]], int(r["src_port"])))
-        nf_idx_list, nf_val_list = [], []
+        nf_tasks = []
         for ep in selected_episodes:
             cand = pref_root / f"{ep}.pcap.zst"
             if not cand.is_file():
                 cand = pref_root / f"{ep}.pcap"
-            ni, nv = extract_nfstream_from_prefix(cand, by_ep_port[ep])
-            nf_idx_list.append(ni)
-            nf_val_list.append(nv)
-        nf_map = dict(zip(np.concatenate(nf_idx_list).tolist(), np.concatenate(nf_val_list)))
+            if not cand.is_file():
+                raise FileNotFoundError(f"Prefix PCAP not found for {ep} under {pref_root}")
+            nf_tasks.append((ep, cand, by_ep_port[ep]))
+        if workers > 1 and len(nf_tasks) > 1:
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                nf_results = list(ex.map(_extract_nfstream_task, nf_tasks))
+        else:
+            nf_results = [_extract_nfstream_task(t) for t in nf_tasks]
+        if [ep for ep, _, _ in nf_results] != selected_episodes:
+            raise RuntimeError("Episode coverage mismatch during NFStreamer extraction")
+        nf_map = dict(
+            zip(
+                np.concatenate([ni for _, ni, _ in nf_results]).tolist(),
+                np.concatenate([nv for _, _, nv in nf_results]),
+            )
+        )
         outputs["nfstream"] = np.asarray([nf_map[int(i)] for i in idx], dtype=np.float32)
 
     if with_trafficformer:
@@ -476,5 +563,7 @@ def extract_wire(
         episodes=len(selected_episodes),
         requests=n_selected,
         verified=verify,
+        cutoffs_checked=bool(cutoffs_by_ep),
+        workers=workers,
         keys=sorted(outputs),
     )

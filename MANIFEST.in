@@ -1,0 +1,16 @@
+include LICENSE README.md DATA.md THIRD_PARTY_NOTICES.md CITATION.cff SHA256SUMS Dockerfile requirements.txt
+include doscope/projection.cpp
+include experiments/expected_tables.json
+recursive-include examples *.py
+recursive-include tests *.py
+prune data
+prune models
+prune paper
+prune encoders
+prune pcaps
+prune external
+prune local-only
+prune outputs
+prune artifacts
+prune validation
+global-exclude *.py[cod] __pycache__ *.so *.tar.gz *.tar.zst *.zip *.pcap *.pcap.zst *.safetensors *.log

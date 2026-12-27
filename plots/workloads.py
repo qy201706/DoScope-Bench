@@ -11,7 +11,7 @@ from experiments.aggregate import INPUT, matrices
 from . import transfer as style
 
 
-def scores(counts=None):
+def scores(counts=None, *, unbinned_rates=None):
     if counts is None:
         counts = json.loads((INPUT / "score-histogram.json").read_text())
     fig, ax = plt.subplots(figsize=(style.SINGLE_COL_IN, 2.03))
@@ -25,9 +25,13 @@ def scores(counts=None):
     for category, label, color, metric in series:
         hist = np.array(counts[category])
         requests = hist.sum() // 5
-        errors = hist[edges[:-1] >= 0].sum() if metric == "fpr" else hist[edges[:-1] < 0].sum()
+        if unbinned_rates is not None and metric in unbinned_rates:
+            rate = float(unbinned_rates[metric])
+        else:
+            errors = hist[edges[:-1] >= 0].sum() if metric == "fpr" else hist[edges[:-1] < 0].sum()
+            rate = errors / hist.sum()
         fractions = hist / hist.sum()
-        legend = f"{label} ({requests:,}; {metric.upper()} {errors / hist.sum():.2%})"
+        legend = f"{label} ({requests:,}; {metric.upper()} {rate:.2%})"
         ax.stairs(fractions, edges, fill=True, color=color, alpha=0.12, linewidth=0)
         handles.append(
             ax.stairs(fractions, edges, color=color, linewidth=1.05, baseline=None, label=legend)
@@ -38,7 +42,7 @@ def scores(counts=None):
     ax.set(
         xlim=(-1, 0.28),
         ylim=(0, None),
-        xlabel=r"Attack score minus threshold, $s-\tau$",
+        xlabel=r"Attack score minus threshold, $s-\gamma$",
         ylabel="Requests in each class (%)",
     )
     ax.set_xticks([-1, -0.75, -0.50, -0.25, 0, 0.25])

@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Yi Qing and DoScope-Bench Contributors
+Copyright (c) 2026 Yi Qing, Kai Zhong, Xu Zhou, Wenqiang Jin, Zhibang Yang, and Kenli Li
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -25,4 +25,4 @@ Note: This MIT License applies solely to the original DoScope-Bench source code
 in this repository (doscope/, experiments/, plots/, examples/, tests/).
 Controlled data bundles distributed via Zenodo (DOI: 10.5281/zenodo.25655955)
 contain selections and derivatives from third-party datasets governed by their
-respective upstream terms; see DATA_ACCESS.md and THIRD_PARTY_NOTICES.md.
+respective upstream terms; see DATA.md and THIRD_PARTY_NOTICES.md.

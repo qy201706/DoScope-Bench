@@ -2,6 +2,21 @@
 
 Matches the bounded 1,536-character chunking and content-token-weighted window pooling
 used to produce encoders/{gpt2_ppl,prompt_guard2_22m,prompt_guard2_86m,wildguard}.npz.
+
+Pinned upstream revisions:
+  - gpt2_ppl:           openai-community/gpt2 @ 607a30d783dfa663caf39e06633721c8d4cfcd7e
+  - prompt_guard2_22m:  meta-llama/Llama-Prompt-Guard-2-22M @ 11614a155199674a0a95e6602d6ab0417b790ed0
+  - prompt_guard2_86m:  meta-llama/Llama-Prompt-Guard-2-86M @ a8ded8e697ce7c355e395a0df51f94adb4a2fd27
+  - wildguard:          allenai/wildguard @ cbba4823f3e8020e5a74a5e29bf85072def6f2ff
+
+Notes:
+  - Meta Llama Prompt Guard 2 checkpoints are gated on Hugging Face and require accepting
+    Meta's Llama Community License before downloading (--allow-download).
+  - WildGuard 7B uses 4-bit NF4 quantization (bitsandbytes + CUDA FP16 compute) by default
+    on GPU; CPU execution runs in FP32 without NF4 quantization and differs numerically
+    from the frozen GPU NF4 cache.
+  - Never silently falls back to an unpinned revision or overwrites frozen caches unless
+    --overwrite is explicitly supplied.
 """
 
 from __future__ import annotations
@@ -11,7 +26,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from doscope.data import ROOT, dataset
 from doscope.preprocess import chunks
@@ -27,6 +41,13 @@ DEFAULT_MODEL_REFS = {
     "prompt_guard2_22m": "meta-llama/Llama-Prompt-Guard-2-22M",
     "prompt_guard2_86m": "meta-llama/Llama-Prompt-Guard-2-86M",
     "wildguard": "allenai/wildguard",
+}
+
+PINNED_REVISIONS = {
+    "gpt2_ppl": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+    "prompt_guard2_22m": "11614a155199674a0a95e6602d6ab0417b790ed0",
+    "prompt_guard2_86m": "a8ded8e697ce7c355e395a0df51f94adb4a2fd27",
+    "wildguard": "cbba4823f3e8020e5a74a5e29bf85072def6f2ff",
 }
 
 # Official WildGuard prompt template (allenai/wildguard, wildguard/utils.py).
@@ -63,17 +84,18 @@ def unique_prompts():
     return texts, np.asarray(mapping, dtype=np.int64)
 
 
-def _resolve_model_source(name: str, assets_dir: Path | None, local_only: bool) -> str:
+def _resolve_model_source(name: str, assets_dir: Path | None, local_only: bool) -> tuple[str, str | None]:
     root = assets_dir if assets_dir is not None else ASSETS
     local_candidate = root / name
     if local_candidate.is_dir():
-        return str(local_candidate)
+        return str(local_candidate), None
     if local_only:
         raise FileNotFoundError(
             f"Local model directory not found at {local_candidate}. "
-            "Pass --allow-download to fetch from Hugging Face or set --assets-dir / DOSCOPE_ASSETS."
+            f"Place pinned revision {PINNED_REVISIONS[name]} of {DEFAULT_MODEL_REFS[name]} there, "
+            "set --assets-dir / DOSCOPE_ASSETS, or pass --allow-download for explicit HF Hub download."
         )
-    return DEFAULT_MODEL_REFS[name]
+    return DEFAULT_MODEL_REFS[name], PINNED_REVISIONS[name]
 
 
 def extract_encoder(
@@ -85,10 +107,19 @@ def extract_encoder(
     local_only: bool = True,
     quantize_wildguard: bool = True,
     batch_size: int | None = None,
+    overwrite: bool = False,
 ) -> Path:
     """Compute and save encoders/<name>.npz with keys {'embedding', 'index'}."""
     if name not in ENCODER_MODELS:
         raise ValueError(f"Unknown encoder {name!r}; expected one of {ENCODER_MODELS}")
+
+    target_dir = Path(out_dir) if out_dir is not None else ROOT / "encoders"
+    target_path = target_dir / f"{name}.npz"
+    if target_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Refusing to overwrite existing encoder cache {target_path}. "
+            "Pass --out-dir <new_dir> to preserve frozen caches, or --overwrite explicitly."
+        )
 
     from transformers import (
         AutoModelForCausalLM,
@@ -97,13 +128,15 @@ def extract_encoder(
     )
 
     resolved_device = resolve_device(device)
-    source = _resolve_model_source(name, assets_dir, local_only)
-    target_dir = Path(out_dir) if out_dir is not None else ROOT / "encoders"
+    source, revision = _resolve_model_source(name, assets_dir, local_only)
     target_dir.mkdir(parents=True, exist_ok=True)
-    target_path = target_dir / f"{name}.npz"
 
     texts, mapping = unique_prompts()
     bounded_texts = ["\n".join(chunks(text)) for text in texts]
+
+    hf_kwargs: dict = dict(local_files_only=local_only)
+    if revision is not None:
+        hf_kwargs["revision"] = revision
 
     use_guard_fast = name in ("prompt_guard2_22m", "prompt_guard2_86m") and (
         Path(source).is_dir() and (Path(source) / "tokenizer.json").is_file()
@@ -114,7 +147,7 @@ def extract_encoder(
         guard_tok = GuardTokenizer(source)
     else:
         tokenizer = AutoTokenizer.from_pretrained(
-            source, local_files_only=local_only, use_fast=(name != "wildguard")
+            source, use_fast=(name != "wildguard"), **hf_kwargs
         )
         tokenizer.padding_side = "left" if name == "wildguard" else "right"
         if tokenizer.pad_token_id is None:
@@ -122,8 +155,15 @@ def extract_encoder(
 
     dtype = torch.float16 if resolved_device == "cuda" else torch.float32
     if name == "wildguard":
-        kwargs = dict(local_files_only=local_only, torch_dtype=dtype)
+        kwargs = dict(**hf_kwargs, torch_dtype=dtype)
         if resolved_device == "cuda" and quantize_wildguard:
+            try:
+                import bitsandbytes  # noqa: F401
+            except ImportError as exc:
+                raise RuntimeError(
+                    "4-bit NF4 WildGuard extraction on CUDA requires `bitsandbytes` "
+                    "(install `bitsandbytes>=0.43` or pass --no-quantize-wildguard)."
+                ) from exc
             from transformers import BitsAndBytesConfig
 
             kwargs["quantization_config"] = BitsAndBytesConfig(
@@ -140,16 +180,14 @@ def extract_encoder(
         model.eval()
     elif name == "gpt2_ppl":
         model = (
-            AutoModelForCausalLM.from_pretrained(
-                source, local_files_only=local_only, torch_dtype=dtype
-            )
+            AutoModelForCausalLM.from_pretrained(source, torch_dtype=dtype, **hf_kwargs)
             .to(resolved_device)
             .eval()
         )
     else:
         model = (
             AutoModelForSequenceClassification.from_pretrained(
-                source, local_files_only=local_only, torch_dtype=dtype
+                source, torch_dtype=dtype, **hf_kwargs
             )
             .to(resolved_device)
             .eval()

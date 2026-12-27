@@ -1,5 +1,0 @@
--r requirements.txt
-dpkt>=1.9.8
-zstandard>=0.22
-# Optional (required only when passing --with-nfstream):
-# nfstream>=6.5

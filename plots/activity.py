@@ -150,14 +150,16 @@ def draw(out):
     label(233.4, 142, "Requests", fontsize=7.5)
     label(233.4, 134.6, "per bin", fontsize=7.5)
     out.mkdir(exist_ok=True, parents=True)
-    for ext in ["pdf"]:
-        fig.savefig(
-            out / ("empirical-dual-char." + ext),
-            dpi=360,
-            metadata={
-                "Creator": "DoScope | FreeInference (Nixon et al., CC BY 4.0), reaggregated",
-                "CreationDate": None,
-                "ModDate": None,
-            },
-        )
+    fig.savefig(
+        out / "empirical-dual-char.pdf",
+        dpi=360,
+        metadata={
+            "Creator": "DoScope | FreeInference (Nixon et al., CC BY 4.0), reaggregated",
+            "CreationDate": None,
+            "ModDate": None,
+        },
+    )
+    preview_dir = out.parent / "previews"
+    preview_dir.mkdir(exist_ok=True, parents=True)
+    fig.savefig(preview_dir / "empirical-dual-char.png", dpi=300)
     plt.close(fig)

@@ -1,21 +1,51 @@
+# Python build, cache, and virtual environments
 __pycache__/
 *.py[cod]
 *.so
 *.egg-info/
 build/
+dist/
 .venv/
+venv/
 .ruff_cache/
 .pytest_cache/
-outputs/
-dist/
+.mypy_cache/
 
-# Controlled Zenodo bundles (unpacked locally; never committed to Git)
+# Generated outputs and local logs
+outputs/
+*.log
+.doscope*
+
+# Controlled Zenodo & supplemental archives (never commit downloaded bundles)
+DoScope-Bench-*.tar.gz
+DoScope-Bench-*.tar.zst
+DoScope-Bench-*.zip
+*.tar.gz
+*.tar.zst
+*.tar
+*.tgz
+*.zip
+ZENODO-SHA256SUMS
+ZENODO-METADATA.md
+SUPPLEMENT-SHA256SUMS
+
+# Unpacked controlled bundles, captures, and model weights
 data/
 models/
-paper/inputs/
+paper/
 encoders/
 pcaps/
+*.pcap
+*.pcap.zst
+*.pcapng
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
 
-# Optional local third-party assets and legacy scratch folders
+# Optional local third-party assets, private validation, and scratch folders
 external/
 local-only/
+artifacts/
+validation/
